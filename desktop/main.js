@@ -3,7 +3,7 @@
  * 界面与处理逻辑仍然完全复用同一份 HTML / JS —— 一份代码，两种发布形态。
  */
 
-const { app, BrowserWindow, dialog, shell, Menu, session, ipcMain } = require('electron');
+const { app, BrowserWindow, dialog, shell, Menu, session, ipcMain, Tray, nativeImage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 
@@ -11,6 +11,120 @@ const APP_DIR = path.join(__dirname, 'app');
 const INDEX = path.join(APP_DIR, 'index.html');
 
 let win = null;
+let tray = null;
+let isQuiting = false;      // 只有真正"退出"才允许关窗口，点 × 一律收进托盘
+let trayHintShown = false;
+let bootTrace = false;      // --debug-boot 时把启动步骤写进日志，平时不写
+
+/*
+ * 启动/崩溃留痕。
+ * 打包后的程序没有控制台，出问题时用户只能看到"闪一下就没了"，
+ * 所以这里把未捕获异常写到文件，用户回报问题时能有一个具体的东西可看。
+ */
+function logLine(msg) {
+  try {
+    const file = path.join(app.getPath('userData'), 'crash.log');
+    fs.appendFileSync(file, '[' + new Date().toISOString() + '] ' + msg + '\n');
+  } catch (e) { /* 日志失败不能再抛错 */ }
+}
+
+function trace(step) {
+  if (bootTrace) logLine('boot: ' + step);
+}
+
+process.on('uncaughtException', function (err) {
+  logLine('uncaughtException: ' + ((err && err.stack) || err));
+});
+
+process.on('unhandledRejection', function (err) {
+  logLine('unhandledRejection: ' + ((err && err.stack) || err));
+});
+
+/*
+ * 托盘图标：优先用打包时带的 png，都没有就用程序图标兜底。
+ * Windows 托盘是 16/32，给大了会被压缩得糊，所以按 16 取。
+ */
+function trayImage() {
+  const cands = [
+    path.join(__dirname, 'tray-16.png'),
+    path.join(__dirname, 'tray.png'),
+    path.join(APP_DIR, 'icon.ico')
+  ];
+  for (const p of cands) {
+    if (fs.existsSync(p)) {
+      const img = nativeImage.createFromPath(p);
+      if (!img.isEmpty()) return img;
+    }
+  }
+  return nativeImage.createEmpty();
+}
+
+function createTray() {
+  if (tray) return tray;
+  tray = new Tray(trayImage());
+  tray.setToolTip('EPUB Master');
+  tray.setContextMenu(
+    Menu.buildFromTemplate([
+      { label: '显示主界面', click: showWindow },
+      { type: 'separator' },
+      {
+        label: '打开输出文件夹',
+        click: function () { shell.openPath(ensureDir(defaultDir())); }
+      },
+      { type: 'separator' },
+      {
+        label: '退出',
+        click: function () {
+          isQuiting = true;
+          app.quit();
+        }
+      }
+    ])
+  );
+  tray.on('click', showWindow);          // 单击就回来
+  tray.on('double-click', showWindow);
+  return tray;
+}
+
+/*
+ * 收进托盘而不是退出。
+ * 窗口只是 hide()，没有 destroy —— 渲染进程、当前导入的书、处理进度、
+ * 结果页全都还在内存里，点托盘回来就是关之前的样子。
+ */
+function hideToTray() {
+  if (!win) return;
+  win.hide();
+  setBackgroundMode(true);
+  if (!trayHintShown && tray && process.platform === 'win32') {
+    trayHintShown = true;
+    try {
+      tray.displayBalloon({
+        title: 'EPUB Master 还在后台',
+        content: '程序已最小化到托盘，双击图标可以回到刚才的进度。要彻底退出请在托盘菜单里选"退出"。'
+      });
+    } catch (e) { /* 系统不支持气泡就算了 */ }
+  }
+}
+
+function showWindow() {
+  if (!win) { createWindow(); return; }
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+  setBackgroundMode(false);
+}
+
+/*
+ * 后台限流：窗口不可见时让页面自己停下来（暂停动画、轮询、进度定时器），
+ * Chromium 那边也把后台节流打开，避免最小化之后还在偷偷跑满一个核。
+ */
+function setBackgroundMode(hidden) {
+  if (!win || win.isDestroyed()) return;
+  try {
+    win.webContents.setBackgroundThrottling(true);
+    win.webContents.send('ef:background', !!hidden);
+  } catch (e) { /* 窗口正在销毁时忽略 */ }
+}
 
 function createWindow() {
   win = new BrowserWindow({
@@ -37,6 +151,19 @@ function createWindow() {
   win.once('ready-to-show', function () {
     win.show();
   });
+
+  // 点 × 不退出，收进托盘；只有托盘菜单里的"退出"才真的关
+  win.on('close', function (e) {
+    if (isQuiting) return;
+    e.preventDefault();
+    trace('close -> tray');
+    hideToTray();
+  });
+  win.on('closed', function () { trace('window destroyed'); });
+  win.webContents.on('did-fail-load', function (e, code, desc, url) {
+    logLine('did-fail-load ' + code + ' ' + desc + ' ' + url);
+  });
+  win.on('show', function () { setBackgroundMode(false); });
 
   // 外链一律丢给系统浏览器，别在应用窗口里跑
   win.webContents.setWindowOpenHandler(function (details) {
@@ -243,15 +370,38 @@ function buildMenu() {
 }
 
 app.whenReady().then(function () {
+  bootTrace = process.argv.indexOf('--debug-boot') >= 0;
+  trace('ready');
   setupIpc();
+  trace('ipc');
   setupDownload();
   buildMenu();
+  trace('menu');
   createWindow();
+  trace('window');
+  try {
+    createTray();
+    trace('tray ok');
+  } catch (e) {
+    // 托盘建不出来不该拖累主界面：记下来，继续按普通窗口程序跑
+    logLine('createTray failed: ' + ((e && e.stack) || e));
+    trace('tray failed');
+  }
   app.on('activate', function () {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    else showWindow();
   });
 });
 
+app.on('before-quit', function () {
+  isQuiting = true;
+  trace('before-quit');
+});
+
+// 窗口全关了也不退出——程序常驻托盘。真退出走托盘菜单或 Cmd+Q
 app.on('window-all-closed', function () {
-  if (process.platform !== 'darwin') app.quit();
+  if (process.platform === 'darwin') return;
+  // Windows 上窗口已经 hide 而不是 close，这里基本不会触发；
+  // 万一被外部销毁，托盘还在就不退出，否则用户以为程序没了
+  if (!tray) app.quit();
 });

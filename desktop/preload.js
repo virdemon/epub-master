@@ -33,5 +33,15 @@ contextBridge.exposeInMainWorld('emDesktop', {
   },
   checkUpdate: function () {
     return ipcRenderer.invoke('ef:check-update');
+  },
+
+  /*
+   * 窗口收进托盘 / 重新打开的通知。
+   * 页面据此暂停动画和定时器，托盘回来时恢复——后台不白烧 CPU。
+   * 只传一个布尔值，不暴露任意 IPC 通道。
+   */
+  onBackgroundChange: function (cb) {
+    if (typeof cb !== 'function') return;
+    ipcRenderer.on('ef:background', function (e, hidden) { cb(!!hidden); });
   }
 });

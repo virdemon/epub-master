@@ -1446,15 +1446,15 @@
    *   第一层：文件字节的 SHA-256。哈希相同就是同一个文件，哪怕文件名、
    *           目录、扩展名完全不同（网页抓的书常把同一张图存成
    *           images/a.jpg 和 images/001/a_1.jpg 两份）。
-   *   第二层：哈希不同但尺寸相同、体积接近的，解码后逐像素比对。
-   *           只有像素数组完全一致才算重复 —— 这是"重新存过一次的同一张图"。
-   *           有预算上限（默认 60 对），超预算就放弃比对，记为"跳过"。
+   *   第二层：哈希不同但尺寸相同的，先用 9×8 灰度哈希筛出画面疑似相同的候选，
+   *           再解码逐像素比对。只有像素数组完全一致才算重复 ——
+   *           这是"同一张图用不同质量重新存过"的情况。
    *
-   * 明确不做的事：不算感知哈希、不比相似度、不看文件名/尺寸/大小是否接近。
-   * 画面高度相似但像素有差异的图，一律当两张不同的图。
+   * 明确不做的事：不按相似度删图。灰度哈希只负责挑候选，
+   * 画面高度相似但有一个像素不同的，一律当两张不同的图。
    */
 
-  var PIXEL_PAIR_BUDGET = 60;      // 最多比对多少对（每对解码 2 张图）
+  var PIXEL_PAIR_BUDGET = 200;     // 最多比对多少对（每对解码 2 张图）
   var PIXEL_MAX_PIXELS = 40e6;     // 超过这个像素数不比对，避免吃掉内存
 
   function hasContentHash() {
@@ -1509,6 +1509,336 @@
       if (ba.close) ba.close();
       if (bb.close) bb.close();
     }
+  }
+
+  /*
+   * 9×8 灰度差分哈希（dHash）。
+   *
+   * 用途只有一句话：在"同尺寸的一堆图"里快速挑出「画面可能是同一张」的候选对。
+   * 它只当筛子，不参与最终判定——真正的结论仍然是解码后逐像素完全相等。
+   * 这样既能把「重新存过、体积差很多」的副本捞出来，又不会因为"看起来像"
+   * 就把两张不同的图删掉。
+   */
+  async function dHashOf(bytes, mediaType) {
+    if (typeof createImageBitmap !== 'function') return null;
+    var bmp = await decodeImage(bytes, mediaType);
+    if (!bmp) return null;
+    try {
+      var W = 9;
+      var H = 8;
+      var c = makeCanvas(W, H);
+      var g = c && c.getContext('2d');
+      if (!g) return null;
+      g.drawImage(bmp, 0, 0, W, H);
+      var d = g.getImageData(0, 0, W, H).data;
+      var gray = [];
+      for (var i = 0; i < W * H; i++) {
+        gray.push(0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2]);
+      }
+      var bits = '';
+      for (var y = 0; y < H; y++) {
+        for (var x = 0; x < W - 1; x++) {
+          bits += gray[y * W + x] < gray[y * W + x + 1] ? '1' : '0';
+        }
+      }
+      return bits;
+    } catch (e) {
+      return null;
+    } finally {
+      if (bmp.close) bmp.close();
+    }
+  }
+
+  /*
+   * 只扫重复图片，不做任何改写。给"开始处理之前先看清楚要删什么"用。
+   *
+   * 和正式流程的区别：这里不解析正文，所以只能说清"哪几个文件是一组、
+   * 各多大、能省多少"，说不到"第几章第几次出现"。逐章的明细在
+   * 处理结果里给——那里才知道章节号。
+   *
+   * @returns {{ok, groups:[{count,bytes,totalBytes,paths}], files, savedBytes, total}}
+   */
+  async function scanDuplicates(input, opts) {
+    opts = opts || {};
+    var bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+    var unzipped;
+    try {
+      unzipped = fflate.unzipSync(bytes);
+    } catch (e) {
+      return { ok: false, groups: [], files: 0, savedBytes: 0, total: 0 };
+    }
+
+    var files = {};
+    Object.keys(unzipped).forEach(function (n) {
+      if (n.charAt(n.length - 1) === '/') return;
+      if (n.indexOf('__MACOSX/') === 0 || /(^|\/)\.DS_Store$/.test(n)) return;
+      if (!IMAGE_EXT.test(n)) return;
+      if (/\.svg$/i.test(n)) return; // 矢量图不参与重编码，也不当重复图处理
+      files[n] = unzipped[n];
+    });
+
+    var items = Object.keys(files).map(function (p) { return { path: p }; });
+    if (items.length < 2) {
+      return {
+        ok: true, groups: [], files: 0, savedBytes: 0, total: items.length,
+        similarGroups: [], similarUnreadable: 0
+      };
+    }
+
+    var g = await groupIdenticalImages(items, files, null, opts.shouldCancel);
+    if (!g.ok) return { ok: false, groups: [], files: 0, savedBytes: 0, total: items.length };
+
+    var groups = [];
+    var saved = 0;
+    var dupFiles = 0;
+    var dropped = [];
+    g.groups.forEach(function (grp) {
+      if (grp.paths.length < 2) return;
+      var each = files[grp.paths[0]] ? files[grp.paths[0]].length : 0;
+      var drop = grp.paths.length - 1;
+      dupFiles += drop;
+      saved += each * drop;
+      for (var d = 1; d < grp.paths.length; d++) dropped.push(grp.paths[d]);
+      groups.push({
+        count: grp.paths.length,
+        bytes: each,
+        totalBytes: each * drop,
+        pixel: !!grp.pixel,
+        paths: grp.paths.slice(0, 8)
+      });
+    });
+    groups.sort(function (a, b) { return b.totalBytes - a.totalBytes; });
+
+    /*
+     * 再找一遍"画面几乎相同"的。已经判为完全相同的文件不再重复参与，
+     * 免得同一张图既出现在"完全相同"里又出现在"疑似"里。
+     */
+    var exactPaths = {};
+    g.groups.forEach(function (grp) {
+      if (grp.paths.length > 1) grp.paths.forEach(function (p) { exactPaths[p] = 1; });
+    });
+    var rest = items.filter(function (it) { return !exactPaths[it.path]; });
+    var similar = { groups: [], unreadable: 0 };
+    if (rest.length >= 2) {
+      similar = await findSimilarImages(rest, files, opts.onSimilarProgress, opts.shouldCancel);
+    }
+
+    return {
+      ok: true,
+      groups: groups,
+      files: dupFiles,
+      savedBytes: saved,
+      dropped: dropped,          // 会被从包里去掉的资源路径（体积预估要跳过它们）
+      total: items.length,
+      pixelPairs: g.pixelPairs,
+      skipped: g.skippedPairs,
+      budgetOut: !!g.budgetOut,
+      similarGroups: similar.groups || [],
+      similarUnreadable: similar.unreadable || 0,
+      similarPairs: similar.pairs || 0
+    };
+  }
+
+  /*
+   * ---------------------------------------------------------------- 相似图
+   *
+   * 前面两层只认"一模一样"：字节相同，或者解码后逐像素相同。
+   * 但实际的书里，同一张插画经常被重新保存过——缩了 1%~2%，
+   * 或者换了 JPEG 质量、位置挪了几像素。这类副本逐像素比对必然失败，
+   * 而阅读时它们看起来就是同一张图。
+   *
+   * 为什么不用"灰度平均差"：实测发现两张内容完全不同、但都是浅色底的图
+   * （一个书页截图和一个界面截图），在 32×32 尺度下的平均差只有 9，
+   * 反而比"同一张图缩了 1.6%"的 14 还小——绝对差值被整体亮度带偏了，
+   * 单靠它一定会误判。
+   *
+   * 改用零均值归一化互相关（NCC）：先减去均值、除以标准差，
+   * 变成"只看结构像不像"，对整体亮度和对比度不敏感。
+   * 实测（同一批图）：
+   *   同一张图换质量      NCC 0.998
+   *   同一张图缩 2%       NCC 0.835
+   *   同一张图缩 1.6%     NCC 0.901
+   *   内容不同的两张图    NCC 0.096 / -0.009
+   * 中间差了一个数量级，阈值定 0.78 非常稳。
+   *
+   * 两段式：先用 32×32 的 NCC 粗筛（便宜），再对候选做 64×64 带平移搜索确认。
+   *
+   * 重要：这一层的结果**永远不自动删除**，只列出来让用户勾选。
+   */
+
+  var SIM_GRID = 64;            // 细比对用的网格
+  var SIM_COARSE_CAND = 0.5;    // 32×32 粗筛阈值（宁可放过，不可错杀）
+  var SIM_THRESHOLD = 0.62;     // 64×64 最终判定（同图最低实测 0.72，不同图最高 0.15）
+  var SIM_STRONG = 0.88;        // 这个以上算"高度相似"
+
+  /* 把位图画成 n×n 灰度，返回 Uint8Array(n*n) */
+  function grayOf(bitmap, n) {
+    var c = makeCanvas(n, n);
+    var g = c && c.getContext('2d');
+    if (!g) return null;
+    g.drawImage(bitmap, 0, 0, n, n);
+    var px = g.getImageData(0, 0, n, n).data;
+    var out = new Uint8Array(n * n);
+    for (var i = 0; i < out.length; i++) {
+      out[i] = (0.299 * px[i * 4] + 0.587 * px[i * 4 + 1] + 0.114 * px[i * 4 + 2]) | 0;
+    }
+    return out;
+  }
+
+  /* 零均值 + 单位方差，之后点积就是相关系数 */
+  function znorm(src) {
+    var n = src.length;
+    var m = 0;
+    for (var i = 0; i < n; i++) m += src[i];
+    m /= n;
+    var v = 0;
+    var d = new Float64Array(n);
+    for (var j = 0; j < n; j++) { var t = src[j] - m; d[j] = t; v += t * t; }
+    var sd = Math.sqrt(v / n) || 1;
+    var out = new Float32Array(n);
+    for (var k = 0; k < n; k++) out[k] = d[k] / sd;
+    return out;
+  }
+
+  /* 把 64×64 降成 32×32（2×2 平均），再归一化 */
+  function halfZ(g) {
+    var n = SIM_GRID;
+    var half = n / 2;
+    var out = new Float32Array(half * half);
+    for (var y = 0; y < half; y++) {
+      for (var x = 0; x < half; x++) {
+        out[y * half + x] = (g[(y * 2) * n + x * 2] + g[(y * 2) * n + x * 2 + 1] +
+          g[(y * 2 + 1) * n + x * 2] + g[(y * 2 + 1) * n + x * 2 + 1]) / 4;
+      }
+    }
+    return znorm(out);
+  }
+
+  function dotN(a, b) {
+    var s = 0;
+    for (var i = 0; i < a.length; i++) s += a[i] * b[i];
+    return s / a.length;
+  }
+
+  /* 64×64 带 ±k 平移搜索的最大相关系数 */
+  function nccShift(a, b, k) {
+    var n = SIM_GRID;
+    var za = znorm(a);
+    var zb = znorm(b);
+    var best = -1;
+    for (var dy = -k; dy <= k; dy++) {
+      for (var dx = -k; dx <= k; dx++) {
+        var s = 0, ca = 0, cb = 0;
+        for (var y = Math.max(0, -dy); y < Math.min(n, n - dy); y++) {
+          for (var x = Math.max(0, -dx); x < Math.min(n, n - dx); x++) {
+            var va = za[y * n + x];
+            var vb = zb[(y + dy) * n + (x + dx)];
+            s += va * vb; ca += va * va; cb += vb * vb;
+          }
+        }
+        var v = s / Math.sqrt((ca * cb) || 1);
+        if (v > best) best = v;
+      }
+    }
+    return best;
+  }
+
+  /**
+   * 找出画面几乎相同的图片。
+   * @returns {{groups:[{paths,bytes,score,strong}], unreadable:number, compared:number, pairs:number}}
+   */
+  async function findSimilarImages(items, files, onTick, shouldCancel) {
+    var res = { groups: [], unreadable: 0, compared: 0, pairs: 0 };
+    if (typeof createImageBitmap !== 'function') return res;
+    if (!items || items.length < 2) return res;
+
+    var grids = [];
+    for (var i = 0; i < items.length; i++) {
+      if (shouldCancel && shouldCancel()) throw new Error('__CANCELLED__');
+      var it = items[i];
+      var bytes = files[it.path];
+      if (!bytes) continue;
+      var bmp = null;
+      try {
+        bmp = await decodeImage(bytes, guessMediaType(it.path));
+        if (!bmp) { res.unreadable++; continue; }
+        var g = grayOf(bmp, SIM_GRID);
+        if (!g) { res.unreadable++; continue; }
+        grids.push({ path: it.path, bytes: bytes.length, g: g, z: halfZ(g) });
+      } catch (e) {
+        res.unreadable++;
+      } finally {
+        if (bmp && bmp.close) bmp.close();
+      }
+      if (onTick) onTick(i + 1, items.length, it.path);
+    }
+    res.compared = grids.length;
+    if (grids.length < 2) return res;
+
+    // 第一段：32×32 相关系数粗筛
+    var cand = [];
+    for (var a = 0; a < grids.length; a++) {
+      for (var b = a + 1; b < grids.length; b++) {
+        var c = dotN(grids[a].z, grids[b].z);
+        if (typeof window !== 'undefined' && window.__SIM_DEBUG && c > 0.2) {
+          console.log('[sim-c] ' + grids[a].path + ' vs ' + grids[b].path + ' = ' + c.toFixed(3));
+        }
+        if (c >= SIM_COARSE_CAND) cand.push([a, b, c]);
+      }
+    }
+    res.pairs = cand.length;
+
+    // 第二段：64×64 带平移搜索确认
+    var parent = new Array(grids.length);
+    for (var p = 0; p < grids.length; p++) parent[p] = p;
+    function find(x) { while (parent[x] !== x) { parent[x] = parent[parent[x]]; x = parent[x]; } return x; }
+    function uni(x, y) { var rx = find(x), ry = find(y); if (rx !== ry) parent[rx] = ry; }
+
+    var scoreOf = {};
+    for (var q = 0; q < cand.length; q++) {
+      var pa = cand[q][0], pb = cand[q][1];
+      var v = nccShift(grids[pa].g, grids[pb].g, 2);
+      if (typeof window !== 'undefined' && window.__SIM_DEBUG) {
+        console.log('[sim] ' + grids[pa].path + ' vs ' + grids[pb].path +
+          ' coarse=' + cand[q][2].toFixed(3) + ' fine=' + v.toFixed(3));
+      }
+      if (v >= SIM_THRESHOLD) {
+        uni(pa, pb);
+        scoreOf[pa + '|' + pb] = v;
+      }
+    }
+
+    var byRoot = {};
+    grids.forEach(function (it2, idx) {
+      var r = find(idx);
+      (byRoot[r] = byRoot[r] || []).push({ idx: idx, path: it2.path, bytes: it2.bytes });
+    });
+
+    var out = [];
+    Object.keys(byRoot).forEach(function (r) {
+      var g2 = byRoot[r];
+      if (g2.length < 2) return;
+      var minScore = 1;
+      for (var x = 0; x < g2.length; x++) {
+        for (var y = x + 1; y < g2.length; y++) {
+          var key = g2[x].idx < g2[y].idx ? g2[x].idx + '|' + g2[y].idx : g2[y].idx + '|' + g2[x].idx;
+          var s = scoreOf[key];
+          if (s != null && s < minScore) minScore = s;
+        }
+      }
+      if (minScore === 1) minScore = SIM_THRESHOLD;
+      // 相似不等于相同，保留体积最大的那张，画质最好
+      g2.sort(function (p1, p2) { return p2.bytes - p1.bytes; });
+      out.push({
+        paths: g2.map(function (o) { return o.path; }),
+        bytes: g2.map(function (o) { return o.bytes; }),
+        score: Math.round(minScore * 100),
+        strong: minScore >= SIM_STRONG
+      });
+    });
+    out.sort(function (p1, p2) { return p2.bytes[0] - p1.bytes[0]; });
+    res.groups = out;
+    return res;
   }
 
   /*
@@ -1578,12 +1908,40 @@
     }
 
     /*
-     * 第一轮：同尺寸 + 字节数完全一样的两组，先比。重新压过一遍的图，
-     *        体积常常一分不差，这一轮基本零浪费。
-     * 第二轮：同尺寸、体积差 5% 以内的相邻两组。同一张图换个质量重存，
-     *        体积会差一点，排序后仍然挨在一起。
-     * 两轮都受总预算限制，超了就停，并在结果里标"有未比对的"。
+     * 第一轮：同尺寸 → 分别算 9×8 灰度哈希，哈希相同的先比。
+     *        这一轮不看体积差多少，专门捞「同一张图用不同质量重存过」的副本
+     *        —— 它们像素完全一样，但字节数可能差一半，旧逻辑的 5% 门槛会漏掉。
+     * 第二轮：同尺寸 + 字节数完全一样的，直接比（重新打包过的图体积常常一分不差）。
+     * 第三轮：同尺寸、体积差 5% 以内的相邻两组，兜底。
+     * 三轮都受总预算约束，超了就停，并在结果里标"有未比对的"。
      */
+    var hashOf = {};
+    var hashBuckets = {};
+    for (var hb = 0; hb < bucketKeys.length && budget > 0; hb++) {
+      var hlist = buckets[bucketKeys[hb]];
+      if (hlist.length < 2) continue;
+      for (var hi = 0; hi < hlist.length; hi++) {
+        var hgi = hlist[hi];
+        if (merged[hgi]) continue;
+        if (hashOf[hgi] === undefined) {
+          var rep = groups[hgi].paths[0];
+          hashOf[hgi] = await dHashOf(files[rep], guessMediaType(rep));
+        }
+        var hv = hashOf[hgi];
+        if (!hv) continue;
+        if (!hashBuckets[hv]) hashBuckets[hv] = [];
+        hashBuckets[hv].push(hgi);
+      }
+    }
+    var hkeys = Object.keys(hashBuckets);
+    for (var hk = 0; hk < hkeys.length && budget > 0; hk++) {
+      var same = hashBuckets[hkeys[hk]];
+      if (same.length < 2) continue;
+      for (var hs = 1; hs < same.length && budget > 0; hs++) {
+        await tryPair(same[0], same[hs]);
+      }
+    }
+
     for (var bi = 0; bi < bucketKeys.length && budget > 0; bi++) {
       var list0 = buckets[bucketKeys[bi]].slice();
       if (list0.length < 2) continue;
@@ -1634,6 +1992,83 @@
   }
 
   /*
+   * 插图说明文字（"插图 1"这种）。
+   *
+   * 只认整段就是一个编号的短文本，正文里提到"插图"不会被误判——
+   * 正文是长句，normalize 之后远超这个模式能匹配的长度。
+   */
+  var CAPTION_RE = /^(?:插\s*图|图)\s*\d+$/;
+
+  function captionLabelOf(el) {
+    if (!el || el.nodeType !== 1) return '';
+    var tag = localTag(el);
+    if (tag === 'img' || tag === 'image' || tag === 'br') return '';
+    /*
+     * 必须是"叶子"节点。
+     * 外层 <div> 包着 <img> 和说明文字时，它的 textContent 恰好也是"插图 1"，
+     * 一旦被当成说明文字去改 textContent，里面的图会被整块抹掉。
+     * 这个坑实测踩过：一本书的图片从 559 张掉到两百多，输出只剩 2 MB。
+     */
+    if (el.children && el.children.length) return '';
+    if (el.querySelector && el.querySelector('img,image,svg,table')) return '';
+    var t = (el.textContent || '').replace(/[\s\u00A0]+/g, '');
+    if (!t || t.length > 12) return '';
+    return CAPTION_RE.test(t) ? t : '';
+  }
+
+  /* 图片旁边的说明文字：先看后面，再看前面 */
+  function siblingCaption(el) {
+    if (!el || !el.parentNode) return null;
+    var s = el.nextSibling;
+    while (s && s.nodeType === 3 && !(s.nodeValue || '').trim()) s = s.nextSibling;
+    if (captionLabelOf(s)) return s;
+    var p = el.previousSibling;
+    while (p && p.nodeType === 3 && !(p.nodeValue || '').trim()) p = p.previousSibling;
+    if (captionLabelOf(p)) return p;
+    return null;
+  }
+
+  /*
+   * 删掉图片之后，"插图 N" 会断号（1、3、4…）。
+   * 按阅读顺序重新连续编号，同时把 img 的 alt 一起改掉，
+   * 否则读屏软件念的还是旧编号，和下面写着的对不上。
+   */
+  function renumberCaptions(chapters) {
+    var seq = 0;
+    var touched = 0;
+    chapters.forEach(function (ch) {
+      (ch.nodes || []).forEach(function (root) {
+        if (!root || root.nodeType !== 1) return;
+        var all = [root];
+        if (root.getElementsByTagName) {
+          var list = root.getElementsByTagName('*');
+          for (var i = 0; i < list.length; i++) all.push(list[i]);
+        }
+        all.forEach(function (el) {
+          if (!captionLabelOf(el)) return;
+          // 再挡一道：有子元素的绝不改写 textContent，宁可漏一个编号也不能毁内容
+          if (el.children && el.children.length) return;
+          var raw = el.textContent || '';
+          var m = /^(\s*)(插\s*图|图)(\s*)(\d+)(\s*)$/.exec(raw);
+          if (!m) return;
+          seq++;
+          var next = m[1] + m[2] + m[3] + seq + m[5];
+          if (next !== raw) {
+            el.textContent = next;
+            touched++;
+          }
+          var box = el.parentNode;
+          var img = box && box.querySelector ? box.querySelector('img') : null;
+          if (img && img.getAttribute && img.getAttribute('alt')) {
+            img.setAttribute('alt', '插图 ' + seq);
+          }
+        });
+      });
+    });
+    return touched;
+  }
+
+  /*
    * 按阅读顺序砍掉"重复出现"的图片。
    *
    * 关键：删的是这一处 <img> 显示，不是资源文件。第一章留着的那张图
@@ -1672,9 +2107,16 @@
         st.kept++;
         continue;
       }
-      // 后续重复出现：只移除这一处引用
+      // 后续重复出现：连同下面的说明文字一起移除，只删图会留下孤零零的"插图 3"
       hit.removed.push(docPath);
       st.removed++;
+      var host = el.parentNode;
+      var cap = siblingCaption(host) || siblingCaption(el);
+      if (cap && cap.parentNode) {
+        cap._efRemoved = true;
+        cap.parentNode.removeChild(cap);
+        st.captionsRemoved = (st.captionsRemoved || 0) + 1;
+      }
       removeNodeAndEmptyParent(el, report);
     }
   }
@@ -2223,6 +2665,35 @@
       if (!grouped.ok) {
         report.warnings.push('当前环境拿不到内容哈希（crypto.subtle 不可用），已跳过重复图片清理，图片全部原样保留。');
       } else {
+        /*
+         * 用户在"疑似重复"清单里勾选的组，并进同一套 canon 映射。
+         * 这些组的像素并不完全相同，所以保留哪张由体积决定——
+         * 留最大的那张，画质最好。
+         */
+        var userGroups = Array.isArray(opts.similarGroups) ? opts.similarGroups : [];
+        var adopted = 0;
+        userGroups.forEach(function (grp) {
+          var paths = (grp || []).filter(function (p) { return files[p]; });
+          if (paths.length < 2) return;
+          var keep = paths[0];
+          paths.forEach(function (p) {
+            if ((files[p] && files[p].length) > (files[keep] && files[keep].length)) keep = p;
+          });
+          paths.forEach(function (p) {
+            /*
+             * 注意：groupIdenticalImages 会给每个路径都写一条 canon（单张也写自己），
+             * 所以这里不能判断 "canon[p] 是否已存在"，否则永远覆盖不上。
+             * 直接建立映射即可——已判为完全相同的文件不会走到这里
+             * （scanDuplicates 已把它们从候选里剔掉）。
+             */
+            if (p !== keep) grouped.canon[p] = keep;
+          });
+          adopted++;
+        });
+        if (adopted) {
+          report.warnings.push('按你的勾选，额外处理了 ' + adopted + ' 组画面高度相似的图片（保留每组体积最大的那张）。');
+        }
+
         dedupe = {
           canon: grouped.canon,
           unhashable: grouped.unhashable,
@@ -2230,6 +2701,7 @@
           positions: 0,
           kept: 0,
           removed: 0,
+          captionsRemoved: 0,
           skipped: 0,
           pixelGroups: 0,
           pixelPairs: grouped.pixelPairs,
@@ -2291,7 +2763,19 @@
     var docTitles = {};
     var headingChapters = 0;
 
-    for (var si = 0; si < spine.length; si++) {
+    /*
+     * 「保留第一次出现」还是「保留最后一次出现」，靠遍历顺序实现：
+     * 正序扫，先遇到的留下；倒序扫，最后出现的留下。
+     * 章节顺序不能因此打乱，所以每篇的产物先按 spine 下标存好，
+     * 循环结束后再按原顺序摊平。
+     */
+    var docOrder = [];
+    for (var oi = 0; oi < spine.length; oi++) docOrder.push(oi);
+    if (dedupe && opts.dedupeKeep === 'last') docOrder.reverse();
+    var perDoc = new Array(spine.length);
+
+    for (var di = 0; di < docOrder.length; di++) {
+      var si = docOrder[di];
       var ref = spine[si];
       var mi = byId[ref.idref];
       if (!mi || !files[mi.path]) continue;
@@ -2351,14 +2835,14 @@
         continue;
       }
 
-      sourceDocs.push({ path: mi.path, title: headTitle, parts: parts.length });
       docTitles[mi.path] = headTitle;
 
+      var docChapters = [];
       for (var pi = 0; pi < parts.length; pi++) {
         var part = parts[pi];
         if (part.level > 0) headingChapters++;
         var title = part.title || (parts.length === 1 ? headTitle : '') || '';
-        chapters.push({
+        docChapters.push({
           srcPath: mi.path,
           nodes: part.nodes,
           title: title,
@@ -2366,6 +2850,26 @@
           newPath: ''
         });
       }
+      perDoc[si] = {
+        sourceDoc: { path: mi.path, title: headTitle, parts: parts.length },
+        chapters: docChapters
+      };
+    }
+
+    // 按原书顺序摊平（倒序扫描时 perDoc 是乱序填进去的）
+    for (var fi = 0; fi < spine.length; fi++) {
+      var rec = perDoc[fi];
+      if (!rec) continue;
+      sourceDocs.push(rec.sourceDoc);
+      for (var rj = 0; rj < rec.chapters.length; rj++) chapters.push(rec.chapters[rj]);
+    }
+
+    /*
+     * 删掉带说明文字的图之后，编号会断（1、3、4…）。
+     * 这里按阅读顺序重排一次；没删过就一个字都不动。
+     */
+    if (dedupe && dedupe.captionsRemoved) {
+      dedupe.captionsRenumbered = renumberCaptions(chapters);
     }
 
     if (!chapters.length) throw new Error('正文里没有找到任何可用的文字内容。');
@@ -2449,6 +2953,9 @@
         pixelSkipped: dedupe.pixelSkipped,
         budgetOut: dedupe.budgetOut,
         skipped: dedupe.skipped,
+        similarAdopted: adopted || 0,
+        captionsRemoved: dedupe.captionsRemoved || 0,
+        captionsRenumbered: dedupe.captionsRenumbered || 0,
         savedBytes: 0,
         droppedResources: 0,
         records: recs.slice(0, 200)
@@ -3136,16 +3643,20 @@
     var dedupeSavedBytes = 0;
     var dedupeDropped = 0;
     if (dedupe) {
-      dedupe.groups.forEach(function (g) {
-        g.paths.forEach(function (p) {
-          if (p === g.paths[0]) return;
-          var rec = imageMap[p];
-          var key = rec ? rec.newPath : p;
-          dedupeDropKey[key] = 1;
-          if (written[key]) return;           // 还有别的地方（比如 CSS）在用，保留
-          var size = (out[key] && out[key].length) || (files[p] && files[p].length) || 0;
-          if (size) { dedupeSavedBytes += size; dedupeDropped++; }
-        });
+      /*
+       * 按 canon 映射算，而不是按 groups：用户勾选的"相似图"不会进 groups，
+       * 但它们同样会被改写成指向保留的那一张，这里必须一并统计，
+       * 否则会出现"文件明明少了 35 个，文案却说一个都没删"。
+       */
+      Object.keys(dedupe.canon).forEach(function (p) {
+        var rep = dedupe.canon[p];
+        if (!rep || rep === p) return;
+        var rec = imageMap[p];
+        var key = rec ? rec.newPath : p;
+        dedupeDropKey[key] = 1;
+        if (written[key]) return;           // 还有别的地方（比如 CSS）在用，保留
+        var size = (out[key] && out[key].length) || (files[p] && files[p].length) || 0;
+        if (size) { dedupeSavedBytes += size; dedupeDropped++; }
       });
       report.dedupe.savedBytes = dedupeSavedBytes;
       report.dedupe.droppedResources = dedupeDropped;
@@ -3239,11 +3750,18 @@
       );
     }
     if (dedupe && report.dedupe && report.dedupe.removed > 0) {
+      var adoptedN = report.dedupe.similarAdopted || 0;
+      var capN = report.dedupe.captionsRemoved || 0;
+      var head = '智能重复图片清理：清除了 ' + report.dedupe.removed + ' 处重复出现的图片';
+      if (adoptedN) head += '（其中 ' + adoptedN + ' 组是你勾选的"画面几乎相同"）';
+      head += '，每组保留第一次出现的位置';
+      if (capN) {
+        head += '；连带删除了 ' + capN + ' 条图片说明文字，剩下的说明已按阅读顺序重新连续编号';
+      }
       report.warnings.push(
-        '智能重复图片清理：清除了 ' + report.dedupe.removed + ' 处重复出现的图片，' +
-        '每张图都保留了第一次出现的位置' +
+        head +
         (report.dedupe.droppedResources
-          ? '；同时移除了 ' + report.dedupe.droppedResources + ' 个内容完全相同、已无人引用的冗余图片文件。'
+          ? '；同时移除了 ' + report.dedupe.droppedResources + ' 个已无人引用的冗余图片文件。'
           : '；资源文件仍被首次出现的位置引用，一个都没有删除。') +
         '完整清单见结果页的「重复图片清理记录」。'
       );
@@ -4071,7 +4589,8 @@
    *   warn   能打开，但某些内容会丢（丢图、字重失效等）
    *   info   只是提示，不影响使用
    */
-  async function diagnose(input) {
+  async function diagnose(input, diagOpts) {
+    diagOpts = diagOpts || {};
     var bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
     var issues = [];
     var info = {
@@ -4322,12 +4841,27 @@
       var k = n.toLowerCase();
       if (!lowerIdx[k]) lowerIdx[k] = n;
     });
+    // 逐张记下尺寸与体积：体积预估要用真实分辨率算，不能拿一个全局系数糊
+    var imageList = [];
     Object.keys(files).forEach(function (n) {
       var len = files[n].length;
       if (IMAGE_EXT.test(n)) {
         info.images++;
         info.imageBytes += len;
         if (/\.svg$/i.test(n)) info.svg++;
+        else {
+          var ib = files[n];
+          var sz = imageSize(ib, null);
+          imageList.push({
+            path: n,
+            bytes: len,
+            w: sz.width | 0,
+            h: sz.height | 0,
+            ext: (sz.ext || extname(n).replace(/^\./, '') || '').toLowerCase(),
+            // PNG IHDR 的 colorType 在偏移 25：4/6 带 alpha 通道
+            alpha: !!(ib[0] === 0x89 && (ib[25] === 4 || ib[25] === 6))
+          });
+        }
       } else if (FONT_EXT.test(extname(n))) {
         info.fonts++;
         info.fontBytes += len;
@@ -4335,6 +4869,18 @@
         info.css++;
       }
     });
+    info.imageList = imageList;
+
+    /*
+     * 抽样校准：挑几张图按当前参数真压一遍，得到"模型该乘多少"。
+     * 只有调用方明确要（传了 sample）才做——它要解码图片，不是零成本。
+     */
+    if (diagOpts.sample && imageList.length) {
+      try {
+        var calRatio = await sampleImageRatio(imageList, files, diagOpts.sample);
+        if (calRatio) info.sampleRatio = calRatio;
+      } catch (e) { /* 校不准就退回纯模型，不影响诊断结果 */ }
+    }
 
     // 大小写写错的引用（Windows 上做的书常见）
     var caseMismatch = 0;
@@ -5240,10 +5786,151 @@
     } catch (e) { /* 只读属性就算了，GC 会处理 */ }
   }
 
+  /*
+   * ---------------------------------------------------------------- 体积预估
+   *
+   * 旧版是「图片 × 固定系数 + 文字 × 0.52」，两处不准：
+   *   1. EPUB 里的文字本来就是 deflate 过的，再乘 0.52 等于把压缩算了两遍；
+   *   2. 图片不分青红皂白用一个系数 —— 全是小图的书会严重低估，
+   *      而超过最长边才会缩的图又被高估。
+   *
+   * 现在按每张图的真实分辨率算：
+   *   预计字节 ≈ 宽 × 高 × 缩放² × 该质量下的每像素字节数
+   * 每像素字节数有个经验表；同时用「这张图自己现在的每像素字节数」兜底，
+   * 已经压得很狠的图会被认出来——再压也不会更小，直接按原样计入。
+   */
+
+  // 质量 → 每像素字节数（照片类图像的经验值，区间内线性插值）
+  var BPP_TABLE = [
+    [55, 0.068], [60, 0.080], [65, 0.095], [70, 0.115],
+    [74, 0.135], [78, 0.160], [82, 0.190], [85, 0.220],
+    [88, 0.270], [92, 0.340], [95, 0.420], [98, 0.500]
+  ];
+
+  function bppAt(q) {
+    var v = Number(q) || 85;
+    if (v <= BPP_TABLE[0][0]) return BPP_TABLE[0][1];
+    for (var i = 0; i < BPP_TABLE.length - 1; i++) {
+      var a = BPP_TABLE[i];
+      var b = BPP_TABLE[i + 1];
+      if (v >= a[0] && v <= b[0]) {
+        var t = (v - a[0]) / (b[0] - a[0]);
+        return a[1] + (b[1] - a[1]) * t;
+      }
+    }
+    return BPP_TABLE[BPP_TABLE.length - 1][1];
+  }
+
+  /* 单张图的输出体积预测。cal 是整本书的校准系数（由抽样实测得出）。 */
+  function predictImageBytes(im, o) {
+    if (!im.w || !im.h) return im.bytes;      // 认不出尺寸的一律原样保留
+    if (im.alpha) return im.bytes;            // 带透明的 PNG 会保持 PNG，基本压不动
+    var longEdge = Math.max(im.w, im.h);
+    var scale = o && o.resize !== false && o.maxEdge && longEdge > o.maxEdge ? o.maxEdge / longEdge : 1;
+    var pixels = im.w * im.h * scale * scale;
+    var cal = o && o.calibration > 0 ? o.calibration : 1;
+    var predicted = pixels * bppAt(o && o.quality) * cal;
+    // 比原图还大就没意义了，重编码时也会原样保留
+    if (predicted > im.bytes * 0.95) predicted = im.bytes;
+    return predicted;
+  }
+
+  /*
+   * 抽样实测校准。
+   *
+   * 光靠"像素数 × 每像素字节数"估不准：同样 1200×1800，一张照片和一张
+   * 线条密集的插图能差一倍。所以挑几张真实图片按当前参数压一遍，
+   * 用"实测 / 预测"的中位数当整本书的校准系数。
+   * 每本只抽 6 张，解码后立即释放，不占着内存。
+   */
+  async function sampleImageRatio(list, files, cfg) {
+    var cands = list.filter(function (im) {
+      return im.w && im.h && !/^(svg|gif|avif|heic)$/i.test(im.ext) && im.bytes > 16000;
+    });
+    if (cands.length < 1) return 0;
+
+    cands.sort(function (a, b) { return b.bytes - a.bytes; });
+    var n = Math.min(cfg.count || 6, cands.length);
+    // 模型表用的是 0~100 的质量刻度，编码器要 0~1，这里换算一次
+    var q100 = cfg.quality != null && cfg.quality <= 1 ? cfg.quality * 100 : (cfg.quality || 85);
+    var ratios = [];
+    for (var i = 0; i < n; i++) {
+      var im = cands[Math.floor((i * cands.length) / n)];
+      var pred = predictImageBytes(im, { resize: cfg.maxEdge > 0, maxEdge: cfg.maxEdge, quality: q100 });
+      if (!pred) continue;
+      var rec = null;
+      try {
+        rec = await compressOne(im.path, files[im.path], guessMediaType(im.path), {
+          budget: Infinity,
+          maxEdge: cfg.maxEdge || 0,
+          quality: cfg.quality,
+          forceJpeg: true
+        });
+      } catch (e) { rec = null; }
+      var actual = rec ? rec.toBytes : im.bytes;
+      ratios.push(actual / pred);
+      if (cfg.debug) {
+        console.log('[sample]', im.path, 'pred', Math.round(pred), 'actual', actual, 'rec?', !!rec);
+      }
+    }
+    if (!ratios.length) return 0;
+    ratios.sort(function (a, b) { return a - b; });
+    var med = ratios[Math.floor(ratios.length / 2)];
+    if (!isFinite(med) || med <= 0) return 0;
+    return Math.max(0.2, Math.min(6, med));
+  }
+
+  /**
+   * 估算输出体积。
+   * @param {object} info diagnose().info
+   * @param {object} opts {resize, maxEdge, quality, keepFonts, preserveCss, dupSavedBytes}
+   * @returns {{bytes:number, imageOut:number, baseOut:number, fontOut:number, calibrated:boolean}}
+   */
+  function estimateOutput(info, opts) {
+    opts = opts || {};
+    if (!info) return { bytes: 0, imageOut: 0, baseOut: 0, fontOut: 0, calibrated: false };
+
+    var total = info.size || 0;
+    var imgBytes = info.imageBytes || 0;
+    var fontBytes = info.fontBytes || 0;
+    var base = Math.max(0, total - imgBytes - fontBytes);
+
+    var imgOut = 0;
+    var dropped = opts.dupPaths || null;
+    var modelOpts = {
+      resize: opts.resize !== false,
+      maxEdge: opts.maxEdge,
+      quality: opts.quality,
+      calibration: opts.calibration
+    };
+    (info.imageList || []).forEach(function (im) {
+      if (dropped && dropped[im.path]) return; // 这副本会被去重删掉，不进包
+      imgOut += predictImageBytes(im, modelOpts);
+    });
+
+    // 非图片部分：包里存的就是 deflate 后的字节，重排后基本持平
+    var baseOut = base * (opts.preserveCss ? 1.0 : 0.98);
+    var fontOut = opts.keepFonts ? fontBytes : 0;
+
+    var est = imgOut + baseOut + fontOut + 8192;
+    est = Math.max(est, total * 0.02);
+    est = Math.min(est, total * 1.02);
+
+    return {
+      bytes: est,
+      imageOut: imgOut,
+      baseOut: baseOut,
+      fontOut: fontOut,
+      calibrated: false
+    };
+  }
+
   return {
     process: process,
     inspect: inspect,
     diagnose: diagnose,
+    estimateOutput: estimateOutput,
+    scanDuplicates: scanDuplicates,
     openBook: openBook,
     readChapter: readChapter,
     readImage: readImage,
@@ -5260,7 +5947,10 @@
       serializeNode: serializeNode,
       splitIntoChapters: splitIntoChapters,
       normalizeCssText: normalizeCssText,
-      planVolumes: planVolumes
+      planVolumes: planVolumes,
+      predictImageBytes: predictImageBytes,
+      bppAt: bppAt,
+      sampleImageRatio: sampleImageRatio
     }
   };
 });

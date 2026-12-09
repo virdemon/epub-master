@@ -64,7 +64,7 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 19 6v6c0 4.2-2.9 7.6-7 9-4.1-1.4-7-4.8-7-9V6z"/><path d="m9 12 2 2 4-4"/></svg>
         <span>全部处理在本机完成</span>
       </div>
-      <div class="nav-version" id="navVersion">EPUB Master v1.3</div>
+      <div class="nav-version" id="navVersion">EPUB Master v1.4</div>
     </div>
   </aside>
 
@@ -112,9 +112,27 @@
               <div class="file-meta">
                 <h2 class="file-title" id="fileTitle">—</h2>
                 <div class="file-author" id="fileAuthor">正在读取…</div>
-                <div class="file-facts" id="fileFacts"></div>
-                <div class="file-name" id="fileName"></div>
                 <div class="file-diag" id="fileDiag"></div>
+
+                <!-- 体积构成：一眼看出这本书的"重量"在哪 -->
+                <div class="file-compose" id="fileCompose" hidden>
+                  <div class="compose-head">
+                    <span>体积构成</span>
+                    <span class="compose-total" id="composeTotal"></span>
+                  </div>
+                  <div class="compose-bar" id="composeBar">
+                    <i class="cs cs-img" id="csImg"></i>
+                    <i class="cs cs-txt" id="csTxt"></i>
+                    <i class="cs cs-font" id="csFont"></i>
+                  </div>
+                  <div class="compose-legend" id="composeLegend"></div>
+                </div>
+
+                <div class="file-facts" id="fileFacts"></div>
+
+                <div class="file-extra" id="fileExtra" hidden></div>
+
+                <div class="file-name" id="fileName"></div>
               </div>
 
               <div class="file-actions">
@@ -200,9 +218,24 @@
             <div class="field row">
               <div>
                 <div class="field-title">智能重复图片清理</div>
-                <div class="field-desc">同一张图在书里出现多次时，只保留第一次出现的位置；只清能确认完全相同的图</div>
+                <div class="field-desc" id="dedupeDesc">同一张图在书里出现多次时，只保留第一次出现的位置；只清能确认完全相同的图</div>
               </div>
               <label class="switch"><input type="checkbox" id="optDedupe" checked /><span></span></label>
+            </div>
+
+            <div class="subgroup" id="dedupeOpts">
+              <div class="field">
+                <div class="field-head">
+                  <div>
+                    <div class="field-title">保留哪一张</div>
+                    <div class="field-desc">删掉的是"重复显示"的位置，不是图片本身的内容。开始处理前会列出清单让你确认</div>
+                  </div>
+                </div>
+                <div class="seg" id="dedupeKeepSeg">
+                  <button type="button" class="seg-btn is-active" data-keep="first">保留首次出现</button>
+                  <button type="button" class="seg-btn" data-keep="last">保留最后出现</button>
+                </div>
+              </div>
             </div>
 
             <div class="field row">
@@ -569,7 +602,7 @@
             <h1>EPUB Master</h1>
             <p class="about-cn">EPUB 排版与压缩大师</p>
             <div class="about-meta">
-              <span class="chip chip-info">版本 1.3</span>
+              <span class="chip chip-info">版本 1.4</span>
               <span class="chip chip-ok">本地运行 · 文件不外传</span>
               <span class="chip chip-info" id="aboutRuntime">运行环境检测中</span>
             </div>

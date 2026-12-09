@@ -69,7 +69,8 @@
     readerFont: 18,
     readerZoom: 100,
     tocW: 264,
-    outVersion: 'auto'      // auto = 跟原书；'2' / '3' = 强制目标版本
+    outVersion: 'auto',     // auto = 跟原书；'2' / '3' = 强制目标版本
+    dedupeKeep: 'first'     // 重复图保留第一次还是最后一次出现
   };
 
   var settings = Object.assign({}, defaults);
@@ -147,7 +148,13 @@
     queue: [],
     batchRunning: false,
     dirHandle: null,
-    book: null
+    book: null,
+    dupPlan: null,       // 导入后扫出来的重复图分组（执行前确认用）
+    dupSavedBytes: 0,    // 去重预计能省下的字节，预估要扣掉
+    dedupeKeep: settings.dedupeKeep || 'first',
+    dupConfirmedFor: '', // 已确认过的「书+策略」组合，避免重复弹确认
+    dupScanPromise: null, // 正在跑的重复图扫描，开始处理前要等它
+    dupPicked: []         // 用户在确认弹窗里勾选的相似组（体积预估要扣掉）
   };
 
   /* ------------------------------------------------------------- 视图 */
@@ -290,6 +297,32 @@
     });
   });
 
+  // 重复图：保留首次出现，还是保留最后出现
+  $$('#dedupeKeepSeg .seg-btn').forEach(function (b) {
+    on(b, 'click', function () {
+      $$('#dedupeKeepSeg .seg-btn').forEach(function (x) { x.classList.remove('is-active'); });
+      b.classList.add('is-active');
+      state.dedupeKeep = b.dataset.keep === 'last' ? 'last' : 'first';
+      try {
+        var s = JSON.parse(localStorage.getItem('epubfix.settings') || '{}');
+        s.dedupeKeep = state.dedupeKeep;
+        localStorage.setItem('epubfix.settings', JSON.stringify(s));
+      } catch (e) { /* 存不下就算了 */ }
+      renderDupHint();
+      updateEstimate();
+    });
+  });
+
+  function syncDedupeUi() {
+    var on2 = !!$('optDedupe').checked;
+    $('dedupeOpts').hidden = !on2;
+    $('dedupeDesc').textContent = on2
+      ? '同一张图在书里出现多次时，只保留选定位置的那一次；只清能确认完全相同的图'
+      : '关闭后，重复出现的图会原样保留';
+    if (on2 && !state.dupPlan && state.current) queueDupScan();
+  }
+  on($('optDedupe'), 'change', syncDedupeUi);
+
   $$('#targetSeg .seg-btn').forEach(function (b) {
     on(b, 'click', function () {
       $$('#targetSeg .seg-btn').forEach(function (x) { x.classList.remove('is-active'); });
@@ -353,10 +386,87 @@
   /* ----------------------------------------------------- 预计输出体积 */
 
   /*
-   * 估算不是承诺。文本按 deflate 后约四成、图片按各模式的实际压缩比经验值算，
-   * 界面上一律标注"约"和区间，避免让人以为这是精确值。
+   * 估算交给引擎按每张图的真实分辨率算（EpubFix.estimateOutput），
+   * 这里只负责把当前界面选项翻译成参数，并把误差范围说清楚。
+   *
+   * 另外每个书会记一个校准系数：跑完一次就把「实际/预估」存下来，
+   * 下次同一本书的预估自动乘上去。第一次可能偏一点，第二次起基本贴合。
    */
-  var IMAGE_FACTOR = { standard: 0.34, deep: 0.2, extreme: 0.1 };
+  var CAL_KEY = 'epubfix.calibration';
+
+  function loadCal() {
+    try { return JSON.parse(localStorage.getItem(CAL_KEY) || '{}') || {}; }
+    catch (e) { return {}; }
+  }
+  function calKeyOf(cur) {
+    if (!cur || !cur.file) return '';
+    return (cur.file.name || '') + '|' + (cur.file.size || 0);
+  }
+  function calFor(cur) {
+    var k = calKeyOf(cur);
+    if (!k) return 1;
+    var v = loadCal()[k];
+    return typeof v === 'number' && v > 0.2 && v < 5 ? v : 1;
+  }
+  function saveCal(cur, actual, estimated) {
+    var k = calKeyOf(cur);
+    if (!k || !estimated || !actual) return;
+    var f = actual / estimated;
+    if (f < 0.2 || f > 5) return;
+    var all = loadCal();
+    // 和上一次的系数做平滑，避免单次异常把预估带飞
+    var prev = typeof all[k] === 'number' ? all[k] : 1;
+    all[k] = prev * 0.4 + f * 0.6;
+    try { localStorage.setItem(CAL_KEY, JSON.stringify(all)); } catch (e) { /* 隐私模式算了 */ }
+  }
+
+  /*
+   * 预估要扣掉"真正不会进包的图片"：完全重复的 + 用户在弹窗里勾选的相似组。
+   * 之前只扣了前者，而这本书一组完全重复都没有，于是预估停在 73.9 MB，
+   * 实际跑完只有 64 MB —— 差了近 10 MB，就是这里漏的。
+   * 保留哪张由体积决定，和引擎里的规则保持一致。
+   */
+  function droppedForEstimate(picked) {
+    var out = {};
+    if (!$('optDedupe') || !$('optDedupe').checked) return out;
+    var cur = state.current;
+    var sizeOf = {};
+    if (cur && cur.diag && cur.diag.info && cur.diag.info.imageList) {
+      cur.diag.info.imageList.forEach(function (im) { sizeOf[im.path] = im.bytes; });
+    }
+    if (state.dupDropped) {
+      Object.keys(state.dupDropped).forEach(function (p) { out[p] = 1; });
+    }
+    (picked || []).forEach(function (grp) {
+      if (!grp || grp.length < 2) return;
+      var keep = grp[0];
+      grp.forEach(function (p) { if ((sizeOf[p] || 0) > (sizeOf[keep] || 0)) keep = p; });
+      grp.forEach(function (p) { if (p !== keep) out[p] = 1; });
+    });
+    return out;
+  }
+
+  function currentEstimate(pickedOverride) {
+    var cur = state.current;
+    if (!cur || !cur.diag) return null;
+    var resize = $('optImages').checked;
+    var keepFonts = !$('optFonts').checked;
+    var picked = pickedOverride === undefined ? state.dupPicked : pickedOverride;
+    var e = EpubFix.estimateOutput(cur.diag.info, {
+      resize: resize,
+      maxEdge: Number($('imgEdge').value) || 1600,
+      quality: Number($('imgQuality').value) || 85,
+      keepFonts: keepFonts,
+      preserveCss: $('optPreserveCss').checked,
+      calibration: (cur.diag.info.sampleRatio || 1),
+      dupPaths: droppedForEstimate(picked)
+    });
+    var cal = calFor(cur);
+    e.raw = e.bytes;
+    e.bytes = Math.max(1024, e.bytes * cal);
+    e.calibration = cal;
+    return e;
+  }
 
   function updateEstimate() {
     var el = $('estSize'), note = $('estNote');
@@ -365,35 +475,18 @@
       note.textContent = '';
       return;
     }
-    var d = state.current.diag.info;
-    var imgBytes = d.imageBytes || 0;
-    var fontBytes = d.fontBytes || 0;
-    var total = state.current.file.size;
-    var textBytes = Math.max(0, total - imgBytes - fontBytes);
+    var e = currentEstimate();
+    if (!e) return;
 
-    var m = modeInfo(state.mode);
-    // 用户手动改了开关就以开关为准
-    var dropFonts = $('optFonts').checked;
-    var resize = $('optImages').checked;
-    var edge = Number($('imgEdge').value) || 1600;
+    el.textContent = '约 ' + fmtBytes(e.bytes);
 
-    var factor = IMAGE_FACTOR[state.mode] || 0.2;
-    if (!resize) factor = 0.98;
-    else if ($('optPreserveCss').checked) factor = Math.min(0.55, factor + 0.2);
-    if (resize && !$('optPreserveCss').checked) { /* 保持模式值 */ }
-    if (resize && edge >= 2400) factor += 0.06;
-
-    var est = textBytes * 0.52 + imgBytes * factor + (dropFonts ? 0 : fontBytes) + 24 * 1024;
-    est = Math.min(est, total * 1.02);
-
-    el.textContent = '约 ' + fmtBytes(est);
     var lines = [];
-    // 图片本来就没压过的书，实际输出可能比这里高两三倍；区间给宽一点，别把话说死
-    lines.push('图片压缩比因书而异：' + fmtBytes(est * 0.55) + ' – ' + fmtBytes(est * 2.2));
+    // 区间收窄到 ±12%：模型按真实分辨率算，剩下的偏差主要来自图片内容本身
+    lines.push(fmtBytes(e.bytes * 0.88) + ' – ' + fmtBytes(e.bytes * 1.12));
 
     if (state.volume && state.target !== '0') {
       var limit = state.target === 'auto' ? 100 * 1048576 : Number(state.target) * 1048576;
-      var n = Math.max(1, Math.ceil(est / limit));
+      var n = Math.max(1, Math.ceil(e.bytes / limit));
       if (state.target === 'auto') {
         lines.push(n > 1 ? '超过 100 MB，会拆成约 ' + n + ' 卷' : '不到 100 MB，单文件输出');
       } else {
@@ -404,6 +497,9 @@
     }
     note.textContent = lines.join('　·　');
   }
+
+  EpubFix._appLocale = EpubFix._appLocale || {};
+  EpubFix._appLocale.saveCalibration = saveCal;
 
   /* --------------------------------------------------------- 导入文件 */
 
@@ -481,10 +577,135 @@
     }).join('');
   }
 
+  /* 体积构成条：图片 / 文字与样式 / 内嵌字体 三段，一眼看出分量在哪 */
+  function renderCompose(info) {
+    var box = $('fileCompose');
+    if (!box) return;
+    if (!info || !info.size) { box.hidden = true; return; }
+    var img = info.imageBytes || 0;
+    var font = info.fontBytes || 0;
+    var rest = Math.max(0, info.size - img - font);
+    var pctOf = function (v) { return info.size ? (v / info.size) * 100 : 0; };
+    var pI = pctOf(img), pT = pctOf(rest), pF = pctOf(font);
+    $('csImg').style.width = pI.toFixed(2) + '%';
+    $('csTxt').style.width = pT.toFixed(2) + '%';
+    $('csFont').style.width = pF.toFixed(2) + '%';
+    $('composeTotal').textContent = fmtBytes(info.size);
+    var items = [['lg-img', '图片', img, pI], ['lg-txt', '文字与样式', rest, pT]];
+    if (font > 0) items.push(['lg-font', '字体', font, pF]);
+    $('composeLegend').innerHTML = items.map(function (it) {
+      return '<span class="' + it[0] + '"><em></em>' + esc(it[1]) +
+        ' <b>' + fmtBytes(it[2]) + '</b>　' + it[3].toFixed(1) + '%</span>';
+    }).join('');
+    box.hidden = false;
+  }
+
+  /* 附加提示条（重复图扫描结果等） */
+  function setExtra(html) {
+    var box = $('fileExtra');
+    if (!box) return;
+    box.innerHTML = html || '';
+    box.hidden = !html;
+  }
+
+  var ICON_SCAN = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7V5a1 1 0 0 1 1-1h2"/><path d="M20 7V5a1 1 0 0 0-1-1h-2"/><path d="M4 17v2a1 1 0 0 0 1 1h2"/><path d="M20 17v2a1 1 0 0 1-1 1h-2"/><path d="M8 12h8"/></svg>';
+  var ICON_OK = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4.5 12.5 5 5 10-11"/></svg>';
+  var ICON_WARN = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.6 21 20H3z"/><path d="M12 9.6v4.8"/><path d="M12 17.4v.2"/></svg>';
+
+  /*
+   * 导入后顺手扫一遍重复图，这样点"开始处理"之前就能说清要删什么。
+   * 只做识别，不动文件；换了书就丢弃上一次的结果（seq 防串台）。
+   */
+  var dupScanSeq = 0;
+  async function queueDupScan() {
+    var cur = state.current;
+    if (!cur || !cur.buffer) return;
+    var seq = ++dupScanSeq;
+    state.dupPlan = null;
+    state.dupSavedBytes = 0;
+    setExtra('<div class="fx">' + ICON_SCAN + '<span>正在检查重复图片…</span></div>');
+    var lastTick = 0;
+    var task = (async function () {
+      try {
+        var plan = await EpubFix.scanDuplicates(cur.buffer, {
+          // 几百张图要解码好几秒，给个进度，别让人以为卡死了
+          onSimilarProgress: function (done, total) {
+            var now = Date.now();
+            if (seq !== dupScanSeq || now - lastTick < 400) return;
+            lastTick = now;
+            setExtra('<div class="fx">' + ICON_SCAN +
+              '<span>正在比对画面相似度　' + done + ' / ' + total + '</span></div>');
+          }
+        });
+        if (seq !== dupScanSeq || state.current !== cur) return;
+        state.dupPlan = plan;
+        state.dupSavedBytes = plan.ok ? plan.savedBytes : 0;
+        state.dupDropped = null;
+        if (plan.ok && plan.dropped && plan.dropped.length) {
+          state.dupDropped = {};
+          plan.dropped.forEach(function (p) { state.dupDropped[p] = 1; });
+        }
+        renderDupHint();
+        updateEstimate();
+      } catch (e) {
+        if (seq !== dupScanSeq) return;
+        setExtra('<div class="fx is-warn">' + ICON_WARN + '<span>重复图片检查失败：' + esc(e.message) + '</span></div>');
+      }
+    })();
+    state.dupScanPromise = task;
+    try { await task; } finally {
+      if (state.dupScanPromise === task) state.dupScanPromise = null;
+    }
+  }
+
+  function renderDupHint() {
+    var p = state.dupPlan;
+    if (!p) { setExtra(''); return; }
+    if (!p.ok) {
+      setExtra('<div class="fx is-warn">' + ICON_WARN + '<span>这个环境拿不到内容哈希，重复图检查被跳过。</span></div>');
+      return;
+    }
+    var sims = p.similarGroups || [];
+    var strong = sims.filter(function (g) { return g.strong; }).length;
+    var keepTxt = state.dedupeKeep === 'last' ? '最后一次出现' : '第一次出现';
+    var frag = '';
+
+    if (p.groups.length) {
+      frag += '<div class="fx">' + ICON_SCAN +
+        '<span><b>' + p.groups.length + ' 组完全相同</b>　共 ' + p.files + ' 个多余副本，可省 <b>' +
+        fmtBytes(p.savedBytes) + '</b>　·　每组保留' + keepTxt + '的那张</span></div>';
+    } else {
+      frag += '<div class="fx is-ok">' + ICON_OK +
+        '<span>没有字节或像素完全相同的图片</span></div>';
+    }
+
+    if (sims.length) {
+      var save = sims.reduce(function (s, g) {
+        return s + g.bytes.reduce(function (a, b) { return a + b; }, 0) - Math.max.apply(null, g.bytes);
+      }, 0);
+      frag += '<div class="fx is-warn">' + ICON_WARN +
+        '<span><b>' + sims.length + ' 组画面几乎相同</b>（' + strong + ' 组高度相似，' +
+        (sims.length - strong) + ' 组疑似）　最多可再省 <b>' + fmtBytes(save) + '</b>' +
+        '　·　处理前会让你逐组确认</span></div>';
+    }
+
+    if (p.budgetOut) {
+      frag += '<div class="fx is-warn">' + ICON_WARN +
+        '<span>图片太多，像素比对达到上限，可能还有没识别出来的重复</span></div>';
+    }
+    if (p.similarUnreadable) {
+      frag += '<div class="fx is-warn">' + ICON_WARN +
+        '<span>有 ' + p.similarUnreadable + ' 张图无法解码，未参与画面比对</span></div>';
+    }
+    setExtra(frag);
+  }
+
   async function loadSingle(file) {
     if (!isEpub(file)) { toast('请选择 .epub 文件', 'err'); return; }
     state.current = { file: file, info: null, diag: null };
     state.result = null;
+    state.dupConfirmedFor = '';
+    state.dupPicked = [];
 
     $('dzEmpty').hidden = true;
     $('fileCard').hidden = false;
@@ -496,6 +717,10 @@
     $('fileName').textContent = file.name + '　·　' + fmtBytes(file.size);
     $('fileName').title = file.name;
     setFacts([]);
+    renderCompose(null);
+    setExtra('');
+    state.dupPlan = null;
+    state.dupSavedBytes = 0;
     $('fileDiag').innerHTML = '';
     if (state.coverUrl) { try { URL.revokeObjectURL(state.coverUrl); } catch (e) {} state.coverUrl = ''; }
     $('coverImg').removeAttribute('src');
@@ -535,7 +760,14 @@
 
     // 结构检查
     try {
-      var d = await EpubFix.diagnose(buf);
+      var d = await EpubFix.diagnose(buf, {
+        sample: {
+          maxEdge: $('optImages').checked ? (Number($('imgEdge').value) || 1600) : 0,
+          // 编码器要 0~1 的质量值，和滑块上的 55~98 不是一回事
+          quality: (Number($('imgQuality').value) || 85) / 100,
+          count: 6
+        }
+      });
       state.current.diag = d;
       var chips = [];
       chips.push('<span class="chip chip-info">EPUB ' + esc(d.info.version || '2') + '</span>');
@@ -554,6 +786,7 @@
         ['内嵌字体', d.info.fonts ? d.info.fonts + ' 个 · ' + fmtBytes(d.info.fontBytes) : '无内嵌字体'],
         ['样式表', d.info.css ? d.info.css + ' 份' : '无']
       ]);
+      renderCompose(d.info);
     } catch (e) {
       $('fileDiag').innerHTML = '<span class="chip chip-err">结构检查失败：' + esc(e.message) + '</span>';
     }
@@ -561,6 +794,7 @@
     $('fileCard').setAttribute('data-ready', '1');
     syncVersionUi();
     updateEstimate();
+    if ($('optDedupe') && $('optDedupe').checked) queueDupScan();
   }
 
   /* --------------------------------------------------------- 处理选项 */
@@ -586,6 +820,7 @@
       targetBytes: targetBytes,
       noImageOptimize: !imgOn,
       imageDedupe: $('optDedupe') ? $('optDedupe').checked : true,
+      dedupeKeep: state.dedupeKeep,
       outputVersion: state.outVersion,
       preserveCss: $('optPreserveCss').checked,
       keepInlineStyles: $('optPreserveCss').checked,
@@ -657,13 +892,235 @@
     openReader('original');
   });
 
+  /*
+   * 去重会真的删掉正文里重复出现的图，属于"改了内容"，不能一声不吭就执行。
+   * 先弹一个清单：删几组、几个副本、省多少、保留哪一次出现的。
+   * 同一本书 + 同一套选项只问一次，改回策略会再问。
+   */
+  function dupConfirmKey(opts, picks) {
+    return [
+      state.current && state.current.file ? state.current.file.name : '',
+      state.current && state.current.file ? state.current.file.size : 0,
+      state.dedupeKeep,
+      opts.imageDedupe ? 1 : 0,
+      (picks || []).join(',')
+    ].join('|');
+  }
+
+  var dupThumbUrls = [];
+  function revokeDupThumbs() {
+    dupThumbUrls.forEach(function (u) { try { URL.revokeObjectURL(u); } catch (e) {} });
+    dupThumbUrls = [];
+  }
+
+  /* 给"疑似重复"清单生成缩略图。失败就退化成只显示文件名，不阻断流程 */
+  async function buildSimThumbs(groups) {
+    var map = {};
+    if (!state.current || !state.current.buffer) return map;
+    var book = null;
+    try {
+      book = await EpubFix.openBook(state.current.buffer);
+      groups.forEach(function (g) {
+        g.paths.slice(0, 3).forEach(function (path) {
+          if (map[path]) return;
+          try {
+            var r = EpubFix.readImage(book, path);
+            if (!r) return;
+            var url = URL.createObjectURL(new Blob([r.bytes], { type: r.mediaType }));
+            dupThumbUrls.push(url);
+            map[path] = url;
+          } catch (e) { /* 单张失败跳过 */ }
+        });
+      });
+    } catch (e) {
+      /* 打不开书就不显示缩略图 */
+    } finally {
+      if (book) { try { EpubFix.closeBook(book); } catch (e) {} }
+    }
+    return map;
+  }
+
+  async function showDedupeConfirm(opts) {
+    var p = state.dupPlan;
+    var similar = (p.similarGroups || []).slice();
+    var keepTxt = state.dedupeKeep === 'last' ? '最后一次出现' : '第一次出现';
+
+    // 完全相同的部分
+    var exactHtml;
+    if (p.groups.length) {
+      var rows = p.groups.slice(0, 10).map(function (g) {
+        return '<tr><td>' + esc(g.paths[0].split('/').pop()) + '</td>' +
+          '<td class="num">' + g.count + ' 份</td>' +
+          '<td class="num">' + fmtBytes(g.totalBytes) + '</td></tr>';
+      }).join('');
+      var moreExact = p.groups.length > 10
+        ? '<p class="hint-line">还有 ' + (p.groups.length - 10) + ' 组未列出。</p>' : '';
+      exactHtml =
+        '<p>有 <b>' + p.groups.length + ' 组</b>图片内容完全一样（字节或像素完全相同），' +
+        '会删掉 <b>' + p.files + ' 个多余副本</b>，只保留每组' + keepTxt + '的那张，' +
+        '省下 <b>' + fmtBytes(p.savedBytes) + '</b>。</p>' +
+        '<table class="dup-table"><thead><tr><th>代表文件</th><th class="num">副本数</th><th class="num">可省</th></tr></thead>' +
+        '<tbody>' + rows + '</tbody></table>' + moreExact;
+    } else {
+      exactHtml = '<p class="hint-line">没有字节或像素完全相同的图片。</p>';
+    }
+
+    // 疑似重复的部分
+    var simHtml = '';
+    if (similar.length) {
+      var thumbs = await buildSimThumbs(similar.slice(0, 24));
+      var simRows = '';
+      similar.forEach(function (g, i) {
+        var showIt = i < 24;
+        var imgs = g.paths.slice(0, 3).map(function (path, k) {
+          var url = thumbs[path];
+          var cls = k === 0 ? ' is-keep' : '';
+          return url
+            ? '<span class="sim-img' + cls + '"><img src="' + url + '" alt="" loading="lazy"></span>'
+            : '';
+        }).join('');
+        var names = g.paths.map(function (path, k) {
+          return (k === 0 ? '<b>' : '') + esc(path.split('/').pop()) + (k === 0 ? '</b>' : '');
+        }).join(' · ');
+        var save = g.bytes.reduce(function (s, b) { return s + b; }, 0) - Math.max.apply(null, g.bytes);
+        simRows +=
+          '<label class="sim-row' + (showIt ? '' : ' is-collapsed') + '">' +
+            '<input type="checkbox" data-g="' + i + '"' + (g.strong ? ' checked' : '') + '>' +
+            '<span class="sim-imgs">' + imgs + '</span>' +
+            '<span class="sim-meta">' +
+              '<span class="sim-names">' + names + '</span>' +
+              '<span class="sim-tags">' +
+                '<i class="' + (g.strong ? 'is-strong' : 'is-weak') + '">' +
+                  (g.strong ? '高度相似' : '疑似') + '</i>' +
+                '<em>相似度 ' + g.score + '%</em>' +
+                '<em>保留最大的 ' + fmtBytes(Math.max.apply(null, g.bytes)) + '</em>' +
+              '</span>' +
+            '</span>' +
+            '<span class="sim-save">省 ' + fmtBytes(save) + '</span>' +
+          '</label>';
+      });
+
+      simHtml =
+        '<div class="dup-sec">' +
+        '<div class="dup-sec-head">' +
+          '<h3>画面几乎相同（需要你确认）</h3>' +
+          '<button type="button" class="btn-ghost small" id="simToggleAll">全选</button>' +
+        '</div>' +
+        '<p class="hint-line">这些不是逐像素相同，而是同一张图被缩过、换个质量重存过。' +
+        '默认只勾选"高度相似"的；"疑似"的请自己看一眼再决定。原书文件不会被改动。</p>' +
+        '<div class="sim-list" id="simList">' + simRows + '</div>' +
+        (similar.length > 24 ? '<p class="hint-line">只列出前 24 组，其余按默认处理。</p>' : '') +
+        '<div class="sim-est" id="simEst"></div>' +
+        '</div>';
+    }
+
+    var html =
+      '<div class="dup-confirm">' +
+        '<div class="dup-sec"><h3>内容完全相同（自动处理）</h3>' + exactHtml + '</div>' +
+        simHtml +
+      '</div>';
+
+    openModal('开始前确认：重复图片怎么处理', html, [
+      { text: '取消', fn: function () { revokeDupThumbs(); closeModal(); } },
+      {
+        text: '跳过重复处理',
+        fn: function () {
+          revokeDupThumbs();
+          closeModal();
+          state.dupPicked = [];
+          updateEstimate();
+          doRun(Object.assign({}, opts, { imageDedupe: false }));
+        }
+      },
+      {
+        text: '确认并开始',
+        primary: true,
+        fn: function () {
+          var picks = [];
+          $$('#modalBody input[data-g]').forEach(function (box) {
+            if (box.checked) picks.push(Number(box.dataset.g));
+          });
+          var groups = picks.map(function (i) { return similar[i].paths.slice(); });
+          revokeDupThumbs();
+          closeModal();
+          state.dupConfirmedFor = dupConfirmKey(opts, picks);
+          state.dupPicked = groups;
+          // 勾选变了，右侧预估要立刻跟着变
+          updateEstimate();
+          var o2 = Object.assign({}, opts, { similarGroups: groups });
+          doRun(o2);
+        }
+      }
+    ]);
+
+    /*
+     * 弹窗里的实时预估：勾一个组，数字就变一次。
+     * 做法是把当前勾选临时塞进 state 算一遍再还原，不污染真实状态。
+     */
+    function picksNow() {
+      var out = [];
+      $$('#modalBody input[data-g]').forEach(function (box) {
+        if (box.checked) out.push(similar[Number(box.dataset.g)].paths.slice());
+      });
+      return out;
+    }
+    function refreshSimEst() {
+      var el = $('simEst');
+      if (!el) return;
+      var picks = picksNow();
+      var e = currentEstimate(picks);
+      if (!e) { el.textContent = ''; return; }
+      el.innerHTML = '已选 <b>' + picks.length + '</b> 组　·　预计输出 <b>约 ' +
+        fmtBytes(e.bytes) + '</b>　（含完全重复部分）';
+    }
+    $$('#modalBody input[data-g]').forEach(function (b) {
+      b.addEventListener('change', refreshSimEst);
+    });
+    refreshSimEst();
+
+    // 全选/全不选 + 折叠的组展开
+    var tgl = $('simToggleAll');
+    if (tgl) {
+      tgl.onclick = function () {
+        var boxes = $$('#modalBody input[data-g]');
+        var allOn = boxes.every(function (b) { return b.checked; });
+        boxes.forEach(function (b) {
+          b.checked = !allOn;
+          b.closest('.sim-row').classList.remove('is-collapsed');
+        });
+        tgl.textContent = allOn ? '全选' : '全不选';
+        refreshSimEst();
+      };
+    }
+    $$('#modalBody input[data-g]').forEach(function (b) {
+      b.onchange = function () { b.closest('.sim-row').classList.remove('is-collapsed'); };
+    });
+  }
+
   async function runSingle() {
     if (state.busy) return;
     if (!state.current) { toast('请先选择一本 EPUB', 'err'); return; }
+    // 重复图还在扫的时候点了开始：等它扫完，否则确认清单会被跳过
+    if (state.dupScanPromise) {
+      toast('正在检查重复图片，扫完就自动开始…');
+      try { await state.dupScanPromise; } catch (e) { /* 扫描失败照常处理 */ }
+    }
     if (!state.current.buffer) {
       state.current.buffer = await state.current.file.arrayBuffer();
     }
 
+    var pre = collectOptions();
+    var plan = state.dupPlan;
+    var hasDup = plan && plan.ok &&
+      ((plan.groups && plan.groups.length) || (plan.similarGroups && plan.similarGroups.length));
+    if (pre.imageDedupe && hasDup && state.dupConfirmedFor !== dupConfirmKey(pre, [])) {
+      showDedupeConfirm(pre);
+      return;
+    }
+    return doRun(pre);
+  }
+
+  async function doRun(opts) {
     state.busy = true;
     state.cancel = false;
     $('startBtn2').disabled = true;
@@ -674,7 +1131,6 @@
     setProgress('unzip', '准备中…', 0);
 
     var t0 = performance.now();
-    var opts = collectOptions();
     // 取消要能中途生效，不能等整个处理跑完才检查
     opts.shouldCancel = function () { return !!state.cancel; };
 
@@ -684,7 +1140,22 @@
         setProgress(p.phase, p.message, p.ratio);
       });
       var ms = Math.round(performance.now() - t0);
+      // 把「预估 vs 实际」记下来，同一本书下次的预估会自己校准
+      try {
+        var estNow = currentEstimate();
+        var actualBytes = (res.bytes && res.bytes.length) ||
+          (res.report && res.report.outputBytes) || 0;
+        if (estNow && actualBytes) saveCal(state.current, actualBytes, estNow.bytes);
+      } catch (e1) { /* 校准失败不影响主流程 */ }
+      // 用刚校准过的系数刷新一次，右侧的数字立刻贴近实际
+      updateEstimate();
       state.result = { res: res, opts: opts, ms: ms, name: state.current.info ? state.current.info.title : state.current.file.name };
+      /*
+       * 处理完就把整本书的 ArrayBuffer 放掉。
+       * 一本 100 MB 的书，这份原始字节是常驻内存里最大的一块；
+       * 需要重跑时 runSingle 会从 File 重新读，代价只有一次磁盘读。
+       */
+      if (state.current) state.current.buffer = null;
       renderResult();
       setProgress('done', '完成', 1);
       $('cancelBtn').hidden = true;
@@ -925,6 +1396,13 @@
       stat('清除重复显示', d.removed + ' 处', d.removed ? '仅移除重复位置的引用' : '没有发现重复',
         d.removed ? 'is-do' : '')
     ];
+    if (d.similarAdopted > 0) {
+      stats.push(stat('其中相似图', d.similarAdopted + ' 组', '你勾选的"画面几乎相同"，每组留体积最大的一张', 'is-do'));
+    }
+    if (d.captionsRemoved > 0) {
+      stats.push(stat('清理说明文字', d.captionsRemoved + ' 条', '图片删了，下面的"插图 N"一起删', 'is-do'));
+      stats.push(stat('说明重新编号', (d.captionsRenumbered || 0) + ' 条', '按阅读顺序重排为连续的 1、2、3…'));
+    }
     if (d.droppedResources > 0) {
       stats.push(stat('移除冗余资源', d.droppedResources + ' 个', '内容相同且已无人引用的文件', 'is-do'));
       stats.push(stat('实际节省', fmtBytes(d.savedBytes || 0), '解压后的图片体积', 'is-do'));
@@ -938,7 +1416,9 @@
 
     var recs = d.records || [];
     $('dedupeNote').textContent = recs.length
-      ? '只清理能确认完全相同的图片，相似但不完全一致的一律保留'
+      ? (d.similarAdopted > 0
+        ? '包含 ' + d.similarAdopted + ' 组你确认的相似图；完全相同的一律清，相似的只按你的勾选清'
+        : '只清理能确认完全相同的图片，相似但不完全一致的一律保留')
       : '这本书没有内容完全相同的重复图片';
     $('dedupeSummary').textContent = recs.length
       ? '（' + recs.length + (rep.dedupeRecordTotal > recs.length ? ' / 共 ' + rep.dedupeRecordTotal : '') + ' 张图）'
@@ -2125,7 +2605,8 @@
 
   on($('diagBtn'), 'click', async function (e) {
     e.stopPropagation();
-    if (!state.current || !state.current.buffer) { toast('请先选择文件', 'err'); return; }
+    // 处理完之后原始字节已经释放，但诊断结果还在，直接复用即可
+    if (!state.current || (!state.current.buffer && !state.current.diag)) { toast('请先选择文件', 'err'); return; }
     var d = state.current.diag || (await EpubFix.diagnose(state.current.buffer));
     state.current.diag = d;
 
@@ -3033,6 +3514,21 @@
 
   /* ------------------------------------------------------------- 启动 */
 
+  /*
+   * 收进托盘后整个界面是不可见的，这时还在跑动效纯属白烧 CPU。
+   * 主进程会发通知，页面这边把动画暂停掉；回来时自动恢复。
+   * 网页版没有这个通道，就用 document.hidden 兜底。
+   */
+  function setAppBackground(flag) {
+    document.documentElement.classList.toggle('is-app-bg', !!flag);
+  }
+  if (window.emDesktop && window.emDesktop.onBackgroundChange) {
+    window.emDesktop.onBackgroundChange(setAppBackground);
+  }
+  document.addEventListener('visibilitychange', function () {
+    setAppBackground(document.hidden);
+  });
+
   (async function boot() {
     // 首页一进来就该是设置里选的那个模式，否则用户改的默认值等于没生效
     applyMode(settings.mode || state.mode, { syncUi: true });
@@ -3051,6 +3547,11 @@
     $$('#verSeg .seg-btn').forEach(function (b) {
       b.classList.toggle('is-active', b.dataset.ver === state.outVersion);
     });
+    state.dedupeKeep = settings.dedupeKeep === 'last' ? 'last' : 'first';
+    $$('#dedupeKeepSeg .seg-btn').forEach(function (b) {
+      b.classList.toggle('is-active', b.dataset.keep === state.dedupeKeep);
+    });
+    syncDedupeUi();
     refreshDirUi();
     loadSettingsUi();
     syncVersionUi();

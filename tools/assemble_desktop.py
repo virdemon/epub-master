@@ -100,6 +100,12 @@ def main():
     shutil.copy2(os.path.join(ROOT, "desktop", "package.json"), os.path.join(app_dir, "package.json"))
     shutil.copy2(html, os.path.join(app_dir, "app", "index.html"))
 
+    # 托盘图标：main.js 是从 __dirname 找的，漏了它托盘就是个空白方块
+    for tray_name in ("tray-16.png", "tray.png", "tray@2x.png"):
+        tray_src = os.path.join(ROOT, "desktop", tray_name)
+        if os.path.exists(tray_src):
+            shutil.copy2(tray_src, os.path.join(app_dir, tray_name))
+
     icon = os.path.join(DIST, "icon.ico")
     if os.path.exists(icon):
         shutil.copy2(icon, os.path.join(app_dir, "app", "icon.ico"))

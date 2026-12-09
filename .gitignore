@@ -30,6 +30,10 @@ local.properties
 mobile/android/local.properties
 
 # ===== 测试素材与输出（大体积）=====
+# test/real/ 是真实书籍与从中抽出的图片，只能留在本机，绝不能进公开仓库
+test/real/
+test/dup_lab/
+.tmp/
 test/*.epub
 test/*.png
 test/out_*/
@@ -56,3 +60,5 @@ test/icon/
 test/apkcheck/
 test/dl/
 *.apk
+test/.edge-profile/
+test/*.md
