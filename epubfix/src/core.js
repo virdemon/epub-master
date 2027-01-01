@@ -1997,7 +1997,7 @@
    * 只认整段就是一个编号的短文本，正文里提到"插图"不会被误判——
    * 正文是长句，normalize 之后远超这个模式能匹配的长度。
    */
-  var CAPTION_RE = /^(?:插\s*图|图)\s*\d+$/;
+  var CAPTION_RE = /^(\s*)(插\s*图|图)(\s*)(\d+)(\s*)$/;
 
   function captionLabelOf(el) {
     if (!el || el.nodeType !== 1) return '';
@@ -2049,19 +2049,25 @@
           // 再挡一道：有子元素的绝不改写 textContent，宁可漏一个编号也不能毁内容
           if (el.children && el.children.length) return;
           var raw = el.textContent || '';
-          var m = /^(\s*)(插\s*图|图)(\s*)(\d+)(\s*)$/.exec(raw);
+          var m = CAPTION_RE.exec(raw);
           if (!m) return;
           seq++;
           var next = m[1] + m[2] + m[3] + seq + m[5];
-          if (next !== raw) {
-            el.textContent = next;
-            touched++;
-          }
-          var box = el.parentNode;
-          var img = box && box.querySelector ? box.querySelector('img') : null;
-          if (img && img.getAttribute && img.getAttribute('alt')) {
-            img.setAttribute('alt', '插图 ' + seq);
-          }
+          if (next === raw) return;
+          el.textContent = next;
+          touched++;
+
+          // 同一段里可能有多张图。只同步紧邻图注、且 alt 只有原编号的那一张。
+          [el.previousElementSibling, el.nextElementSibling].some(function (node) {
+            if (!node) return false;
+            var imgs = localTag(node) === 'img' ? [node] : node.querySelectorAll('img');
+            if (imgs.length !== 1) return false;
+            var alt = imgs[0].getAttribute('alt') || '';
+            var label = CAPTION_RE.exec(alt);
+            if (!label || label[4] !== m[4]) return false;
+            imgs[0].setAttribute('alt', alt.replace(/\d+/, seq));
+            return true;
+          });
         });
       });
     });

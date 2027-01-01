@@ -119,6 +119,32 @@ server.listen(0, '127.0.0.1', async () => {
   const imgSrcs = html => (html.match(/<img\b[^>]*\ssrc="([^"]*)"/g) || [])
     .map(t => (t.match(/src="([^"]*)"/) || ['', ''])[1]);
 
+  /* 复用样书的图片，在同一容器里并排放带编号和带说明的图。 */
+  const captions = await page.evaluate(async (data) => {
+    const { unzipSync, zipSync, strToU8, strFromU8 } = window.fflate;
+    const book = unzipSync(Uint8Array.from(atob(data), c => c.charCodeAt(0)));
+    const ch = 'OEBPS/text/ch1.xhtml';
+    book[ch] = strToU8(strFromU8(book[ch]).replace(/<body>[\s\S]*<\/body>/, `<body><h1>第一章</h1>
+      <figure><img src="../images/a.png" alt="桥下有两只船"/><figcaption>插图 1</figcaption></figure>
+      <figure><img src="../images/a.png" alt="重复图"/><figcaption>插图 2</figcaption></figure>
+      <div>
+        <p><img src="../images/b.png" alt="图 3 是渡口"/></p><p>插图 3</p>
+        <p><img src="../images/u000.png" alt="图 4"/></p><p>图 4</p>
+        <p><img src="../images/u001.png" alt=""/></p><p>插图 5</p>
+      </div>
+    </body>`));
+    const result = await window.EpubFix.process(zipSync(book, { level: 0 }), { noImageOptimize: true });
+    const files = unzipSync(result.volumes[0].bytes);
+    const key = Object.keys(files).find(k => k.endsWith('.xhtml') && strFromU8(files[k]).includes('figcaption'));
+    const doc = new DOMParser().parseFromString(strFromU8(files[key]), 'application/xhtml+xml');
+    return {
+      alts: Array.from(doc.querySelectorAll('img'), img => img.getAttribute('alt')),
+      labels: Array.from(doc.querySelectorAll('figcaption, p'), el => el.textContent).filter(Boolean)
+    };
+  }, b64);
+  ok(captions.labels.join('|') === '插图 1|插图 2|图 3|插图 4', '删除重复图注后连续编号', captions.labels);
+  ok(captions.alts.join('|') === '桥下有两只船|图 3 是渡口|图 3|', '只更新对应图片的编号，保留读屏说明和空 alt', captions.alts);
+
   console.log('[1] 默认开启：处理一遍（不改图片编码，只看去重）');
   const rOn = await run({ mode: 'standard', noImageOptimize: true, rebuildToc: true });
   const rOff = await run({ mode: 'standard', noImageOptimize: true, rebuildToc: true, imageDedupe: false });
